@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import unicodedata
 from typing import List, Optional
 
 from dotenv import load_dotenv
@@ -10,7 +11,7 @@ from pydantic import BaseModel
 
 from chat_chain import make_chat_chain
 from kb_loader import load_kb_docs
-from retriever import build_or_load_index, format_docs
+from retriever import build_or_load_index, format_docs, load_index_if_fresh
 from summarizer_chain import make_summarizer_chain
 from translation import translate_texts
 
@@ -41,6 +42,14 @@ READY_EVENT = asyncio.Event()
 READY_META = {"status": "initializing"}
 LAST_REPORT_TEXT: Optional[str] = None
 
+# Precompile regexes used by normalize_report_text for performance and clarity
+_RE_LETTER_DIGIT = re.compile(r"(?<=[A-Za-z])(?=\d)")
+_RE_DIGIT_LETTER = re.compile(r"(?<=\d)(?=[A-Za-zµ%/])")
+_RE_PRE_CMP = re.compile(r"(?<=[A-Za-z0-9%/µ])(?=[<>≤≥])")
+_RE_CMP_DIGIT = re.compile(r"([<>≤≥])(?=[0-9])")
+_RE_SPACE_AROUND_CMP = re.compile(r"\s*([<>≤≥])\s*")
+_RE_COLLAPSE_WS = re.compile(r"[ \t\f\v]+")
+
 
 class SummarizeReq(BaseModel):
     report: str
@@ -67,69 +76,23 @@ class TranslateReq(BaseModel):
 def normalize_report_text(text: str) -> str:
     if not text:
         return text
-    normalized = text.replace("\u00A0", " ").replace("\u2009", " ")
-    normalized = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", normalized)
-    normalized = re.sub(r"(?<=\d)(?=[A-Za-zµ%/])", " ", normalized)
-    normalized = re.sub(r"(?<=[A-Za-z0-9%/µ])(?=[<>≤≥])", " ", normalized)
-    normalized = re.sub(r"([<>≤≥])(?=[0-9])", r"\1 ", normalized)
-    normalized = re.sub(r"\s*([<>≤≥])\s*", r" \1 ", normalized)
-    normalized = re.sub(r"[ \t\f\v]+", " ", normalized)
-    return normalized.strip()
+    # Normalize compatibility characters (e.g. ligatures, fullwidth forms)
+    text = unicodedata.normalize("NFKC", text)
+    # Replace common non-breaking / thin spaces with normal space
+    text = text.replace("\u00A0", " ").replace("\u2009", " ")
+    # Remove control characters except newline and tab
+    text = "".join(ch for ch in text if ord(ch) >= 0x20 or ch in "\n\t")
 
-
-def _mock_summary(report: str) -> str:
-    text = (report or "").strip()
-    if not text:
-        return "### SUMMARY\nNo report content provided."
-
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    sentences = [entry.strip() for entry in sentences if entry.strip()]
-    overview = " ".join(sentences[:4]) if sentences else text[:400]
-
-    finding_lines = []
-    for token in ["pain", "blood", "pressure", "heart", "chest", "lab", "imaging", "follow-up"]:
-        if re.search(rf"\b{re.escape(token)}\b", text, re.IGNORECASE):
-            finding_lines.append(f"- Mentions {token} [REPORT]")
-    if not finding_lines:
-        finding_lines = [
-            "- The report text was captured and can be reviewed in chat [REPORT]",
-            "- Add more specific details for a richer summary [REPORT]",
-        ]
-
-    return (
-        "### SUMMARY\n"
-        f"{overview}\n\n"
-        "### KEY FINDINGS\n"
-        + "\n".join(finding_lines[:6])
-        + "\n\n### FOLLOW-UP POINTS\n- Not explicitly stated in the report."
-    )
-
-
-def _mock_chat_answer(question: str, report: str) -> str:
-    q = (question or "").strip()
-    report = (report or "").strip()
-    if not q:
-        return "Please ask a specific question."
-    if not report:
-        return "No patient report is available. Paste a report first, then ask your question."
-
-    low_q = q.lower()
-    if "summary" in low_q:
-        return "I can summarize this report. Use the Summarize action, then ask follow-up questions. [REPORT]"
-    if "risk" in low_q or "concern" in low_q:
-        return (
-            "Potential concerns should be interpreted by a clinician. "
-            "I can point out mentions from the report, but not diagnose. [REPORT]"
-        )
-    if "medication" in low_q or "drug" in low_q:
-        return "I can list medication mentions found in the report text. [REPORT]"
-
-    snippet = report[:350] + ("..." if len(report) > 350 else "")
-    return (
-        "I do not have a live model response right now, but I can still ground to your report.\n\n"
-        f"Report excerpt: {snippet}\n\n"
-        "Ask a narrower question (medications, labs, follow-up, imaging) for a more focused answer. [REPORT]"
-    )
+    # Insert spaces between letters and digits, digits and letters/units
+    text = _RE_LETTER_DIGIT.sub(" ", text)
+    text = _RE_DIGIT_LETTER.sub(" ", text)
+    # Ensure spacing around comparison operators and before numeric values
+    text = _RE_PRE_CMP.sub(" ", text)
+    text = _RE_CMP_DIGIT.sub(r"\1 ", text)
+    text = _RE_SPACE_AROUND_CMP.sub(r" \1 ", text)
+    # Collapse repeated whitespace
+    text = _RE_COLLAPSE_WS.sub(" ", text)
+    return text.strip()
 
 
 async def _async_build_index():
@@ -139,16 +102,23 @@ async def _async_build_index():
             READY_META = {"ok": True, "status": "disabled", "reason": "ENABLE_RAG_INDEX=0"}
             return
 
-        KB_DOCS = load_kb_docs(KB_GLOB)
-        VS, RETRIEVER, meta = build_or_load_index(
-            KB_DOCS,
-            kb_glob=KB_GLOB,
-            index_dir=INDEX_DIR,
-            chunk_size=CHUNK_SIZE,
-            chunk_overlap=CHUNK_OVERLAP,
-            model_name=EMBED_MODEL,
-            k=TOP_K,
+        # Try to load an existing on-disk index first (avoids reading KB files)
+        VS, RETRIEVER, meta = load_index_if_fresh(
+            KB_GLOB, index_dir=INDEX_DIR, model_name=EMBED_MODEL, k=TOP_K
         )
+
+        # If no fresh index is available, load KB docs and build the index
+        if not VS:
+            KB_DOCS = load_kb_docs(KB_GLOB)
+            VS, RETRIEVER, meta = build_or_load_index(
+                KB_DOCS,
+                kb_glob=KB_GLOB,
+                index_dir=INDEX_DIR,
+                chunk_size=CHUNK_SIZE,
+                chunk_overlap=CHUNK_OVERLAP,
+                model_name=EMBED_MODEL,
+                k=TOP_K,
+            )
         READY_META = {"ok": True, "kb_docs": len(KB_DOCS), **meta}
     except Exception as exc:
         # Keep app available even if indexing fails.
@@ -193,9 +163,7 @@ async def summarize(req: SummarizeReq):
     try:
         output = chain.invoke({"report": report})
     except Exception as exc:
-        if not ALLOW_MOCK_FALLBACK:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        output = _mock_summary(report)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return {
         "text": output,
@@ -229,9 +197,7 @@ async def chat(req: ChatReq):
     try:
         answer = chain.invoke({"question": question, "report": report})
     except Exception as exc:
-        if not ALLOW_MOCK_FALLBACK:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        answer = _mock_chat_answer(question, report)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     return {"text": answer, "ready": True, "meta": READY_META}
 

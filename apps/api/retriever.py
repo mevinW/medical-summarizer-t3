@@ -136,3 +136,24 @@ def build_or_load_index(
         make_retriever(vs, k=k),
         {**meta, "status": "built", "source": "rebuild"},
     )
+
+
+def load_index_if_fresh(kb_glob: str, index_dir: str = "faiss_index", model_name: str = DEFAULT_EMBED_MODEL, k: int = 8):
+    """Attempt to load a persisted vectorstore if the on-disk index matches the
+    current KB fingerprint and embedding model. Returns (vs, retriever, meta)
+    on success or (None, None, None) if no fresh index is present.
+    """
+    kb_fp = _fingerprint_files(kb_glob)
+    vs = _load_if_fresh(index_dir, kb_fp, model_name)
+    if not vs:
+        return None, None, None
+    return (
+        vs,
+        make_retriever(vs, k=k),
+        {
+            "status": "loaded",
+            "source": "disk",
+            "kb_fingerprint": kb_fp,
+            "embedding_model": model_name,
+        },
+    )
